@@ -240,6 +240,35 @@ index offsets bhi check kiye, last snapshot 224 par start hota hai and index 228
 
 
 
+# PHASE 2
+implemented queue, acceptor thread inserts clients into the queue or dispatcher thread removes clients from the queue.Because these two threads can access the queue at the same time, we need a mutex to protect it. mutex is not held while the dispatcher talks to the server verna  acceptor wouldn't be able to add new clients while the server is busy ryt.
+
+what socket is my understanding: endpoint of communication lik we need two different sockets because it communicates with two different programs
+
+sendAll func: send wala problem ke aik time per sare bytes nai bheje jate chunks me jate wo, so we have to endure ke sare bytes chale gaye hain in our implementation, ssize_t signed type to represent negative values for errors
+
+senError: agar server busy hai or already client wait ker re hain or queue me add nai hota client to client ko pata hona chaiye ke response me tdbg file hai ya  error message.
+
+
+A checksum is a small value calculated from data, used to check whether that data has changed or become corrupted.The receiver recalculates and compares it.
+CRC-32: A checksum algorithm that produces a 32-bit (4-byte) result.
+Status: One byte, 0 for success and 1 for error.
+Payload: The actual message or .tdbg file bytes.
+Response format: status,payload, crc CRC is calculated over status + payload.
+createListenSocket(): Creates a TCP socket, sets options, binds it to a local port, and starts listening for clients, listen() makes it ready to receive connections. main kam iska: it is used by the load balancer to wait for clients.
+
+connectToServer will be used by the load balancer to connect to the backend server
+
+connectToServer() creates a TCP socket and tries to connect it to the backend server's IP address and port. Unlike createListenSocket(), which waits for incoming connections, this function initiates a connection. We use inet_pton() to convert the server IP into binary format and connect() to establish the TCP connection. If anything fails, we close the socket and return -1. Otherwise, we return the connected socket.
+
+The & tells the shell to start the program in the background, system() executes the shell command, 0 means successful command
+
+
+
+
+
+
+
 
 
 
