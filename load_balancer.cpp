@@ -25,12 +25,16 @@
 
 #include <iostream>
 #include <string>
+#include <cstring>
 #include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cerrno>
 #include <thread>
 #include <mutex>
+#include <ctime>
+
+
 
 #include <unistd.h>
 #include <signal.h>
@@ -394,31 +398,186 @@ bool startServer(int port)
 
     return false;
 }
-int connectToServerWithWakeup() 
-{
-    // 1. Try connectToServer(). If it works, return that socket. The server is alive.
-    // 2. Otherwise call startServer(). If it fails, return -1.
-    // 3. Try connectToServer() up to STARTUP_MAX_ATTEMPTS times 
-    // 4. Return the first working socket, or -1 if the server never came up.
-}
 
+int connectToServerWithWakeup()
+{
+
+
+    // 1. Try connecting to existing server
+    int serverSock = connectToServer(
+        serverHost.c_str(), serverPort
+    );
+
+    if (serverSock != -1)
+    {
+        return serverSock;
+    }
+
+    // 2. Server is down, try starting it
+    if (!startServer(serverPort))
+    {
+        return -1;
+    }
+
+    // 3. Wait for server to start
+    for (int i = 0; i < STARTUP_MAX_ATTEMPTS; i++)
+    {
+        usleep(STARTUP_POLL_INTERVAL_MS * 1000);
+
+        serverSock = connectToServer(
+            serverHost.c_str(), serverPort
+        );
+
+        if (serverSock != -1)
+        {
+            return serverSock;
+        }
+    }
+
+    // 4. Server failed to start
+    return -1;
+}
 
 // =============================================================================================
 // PART 2: PASSING THE STRING AND THE REPLY (one client, called by the main thread only)
 // =============================================================================================
 
 
+bool relayStream(int fromSock, int toSock)
+{
+    char buffer[IO_BUFFER_SIZE + 4];
+
+    size_t held = 0;
+    size_t totalBytes = 0;
+
+    uint32_t crc = 0xFFFFFFFFu;
+
+    while (true)
+    {
+        ssize_t received = recv(
+            fromSock,
+            buffer + held,
+            IO_BUFFER_SIZE,
+            0
+        );
+
+        if (received < 0)
+        {
+            if (errno == EINTR)
+                continue;
+
+            return false;
+        }
+
+        if (received == 0)
+        {
+            break;
+        }
+
+        size_t total = held + received;
+
+        if (total > 4)
+        {
+            size_t bodySize = total - 4;
+
+            crc = crc32Update(
+                crc,
+                (const unsigned char *)buffer,
+                bodySize
+            );
+
+            if (!sendAll(toSock, buffer, bodySize))
+            {
+                return false;
+            }
+
+            totalBytes += bodySize;
+
+            // Keep the last 4 bytes
+            memmove(buffer, buffer + bodySize, 4);
+
+            held = 4;
+        }
+        else
+        {
+            held = total;
+        }
+    }
+
+    // Must contain a checksum and at least a status byte
+    if (held != 4 || totalBytes == 0)
+    {
+        return false;
+    }
+
+    crc = crc ^ 0xFFFFFFFFu;
+
+    // Reconstruct the received checksum
+    uint32_t receivedCRC = 0;
+
+    for (int i = 0; i < 4; i++)
+    {
+        receivedCRC |=
+            (uint32_t)(unsigned char)buffer[i] << (8 * i);
+    }
+
+    if (crc != receivedCRC)
+    {
+        return false;
+    }
+
+    // Only forward checksum if it matches
+    return sendAll(toSock, buffer, 4);
+}
+
+
+
 void relayOneClient(ClientInfo &c)
 {
-    // 1. serverSock = connectToServerWithWakeup().
-    //    If it is -1: sendError "backend server failed to start", close clientSock, return.
-    // 3. Client -> server: repeat recv() from clientSock into a buffer of IO_BUFFER_SIZE and sendAll() it to serverSock.
-    //    Stop when recv() returns 0 (the client finished sending) or fails.
-    // 4. Call shutdown(serverSock, SHUT_WR), so the server knows the string is complete.
-    // 5. Server -> client: repeat recv() from serverSock and sendAll() to clientSock.
-    //    Stop when recv() returns 0 (the server sent its whole reply and closed) or fails.
-    // 6. Close both sockets.
+    int clientSock = c.sock;
+
+    // 1. Connect to backend server
+    int serverSock = connectToServerWithWakeup();
+
+    if (serverSock == -1)
+    {
+        sendError(clientSock,
+                  "backend server failed to start");
+
+        close(clientSock);
+        return;
+    }
+
+    // 2. Forward source from client to server
+    if (!relayStream(clientSock, serverSock))
+    {
+        close(serverSock);
+
+        sendError(clientSock,
+                  "upload failed or checksum mismatch");
+
+        close(clientSock);
+        return;
+    }
+
+    // 3. Tell server that upload is complete
+    if (shutdown(serverSock, SHUT_WR) == -1)
+    {
+        close(serverSock);
+        sendError(clientSock, "backend connection failed");
+        close(clientSock);
+        return;
+    }
+
+    // 4. Forward server's response to client
+    relayStream(serverSock, clientSock);
+
+    // 5. Close both connections
+    close(serverSock);
+    close(clientSock);
 }
+
+
 
 
 // =============================================================================================
@@ -428,33 +587,190 @@ void relayOneClient(ClientInfo &c)
 
 void acceptLoop(int listenSock)
 {
-    // Repeat: accept() a new client. 
-    //  If pendingClients.size() is already MAX_PENDING_CLIENTS: unlock, sendError "server busy, try again later",
-    // else
-    // Lock queueMutex.
-    //   close the client, and go on.
-    //   Otherwise enqueue the client socket.
-    // Never wait for the server here, so new clients are always accepted quickly.
-    // If accept() fails, print the error and keep going (do not end the thread).
+    while (flag)
+    {
+        sockaddr_in clientAddress{};
+        socklen_t addressLength = sizeof(clientAddress);
+
+        // 1. Accept incoming client
+        int clientSock = accept(
+            listenSock,
+            (sockaddr*)&clientAddress,
+            &addressLength
+        );
+
+        if (clientSock == -1)
+        {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                usleep(10000);
+                continue;
+            }
+
+            if (flag && errno != EINTR)
+            {
+                perror("accept failed");
+            }
+
+            continue;
+        }
+
+        // 2. Set close-on-exec for Mac
+        int flags = fcntl(clientSock, F_GETFD);
+
+        if (flags == -1 ||
+            fcntl(clientSock, F_SETFD,
+                  flags | FD_CLOEXEC) == -1)
+        {
+            close(clientSock);
+            continue;
+        }
+
+        // 3. Store client information
+        ClientInfo c;
+
+        c.sock = clientSock;
+        c.address = inet_ntoa(clientAddress.sin_addr);
+        c.port = ntohs(clientAddress.sin_port);
+        c.arrivedAt = time(nullptr);
+
+        bool accepted = false;
+
+        // 4. Check queue and enqueue
+        {
+            lock_guard<mutex> lock(queueMutex);
+
+            if (pendingClients.size() < MAX_PENDING_CLIENTS)
+            {
+                pendingClients.enqueue(c);
+                accepted = true;
+            }
+        }
+
+        // 5. Reject client if queue is full
+        if (!accepted)
+        {
+            sendError(clientSock,
+                      "server busy, try again later");
+
+            close(clientSock);
+        }
+    }
 }
+
+
+
 void dispatcherLoop()
 {
-    // This runs in the main thread and never ends.
-    // Repeat:
-    //   Lock queueMutex, take ONE client out of the queue if there is one, unlock.
-    //   If we got a client: call relayOneClient(). The next client is taken out of the queue only after this one is finished.
+    while (flag)
+    {
+        ClientInfo c;
+        bool found = false;
+
+        // 1. Take a client from the queue
+        {
+            lock_guard<mutex> lock(queueMutex);
+
+            if (!pendingClients.isEmpty())
+            {
+                c = pendingClients.dequeue();
+                found = true;
+            }
+        }
+
+        // 2. If queue is empty, wait briefly
+        if (!found)
+        {
+            usleep(10000);
+            continue;
+        }
+
+        // 3. Check client's waiting time
+        time_t currentTime = time(nullptr);
+
+        if (difftime(currentTime, c.arrivedAt) > 30)
+        {
+            close(c.sock);
+            continue;
+        }
+
+        // 4. Process the client
+        relayOneClient(c);
+    }
 }
+
 
 void handler(int sg) {
     (void)sg;
     flag = 0;
 }
+
+
 int main(int argc, char *argv[])
 {
+    // 1. Check command-line arguments
+    if (argc != 3)
+    {
+        cout << "Usage: ./load_balancer <server_ip> <server_port>"
+             << endl;
 
-    signal(SIGINT, handler); // whenever ctrl+c will be pressed to exit the program the flag wll be set so insead of using infinite loop you can loop on flag to safely close things and exit
-    // 2. listenSock = createListenSocket(LB_PORT).
-    // 3. Start a thread that runs acceptLoop(listenSock) and detach it.
-    // 4. Call dispatcherLoop().
+        return 1;
+    }
+
+    // 2. Store backend server information
+    serverHost = argv[1];
+    serverPort = atoi(argv[2]);
+
+    if (serverPort <= 0 || serverPort > 65535)
+    {
+        cout << "Invalid server port" << endl;
+        return 1;
+    }
+
+    // 3. Register signal handlers
+    signal(SIGINT, handler);
+    signal(SIGPIPE, SIG_IGN);
+
+    // 4. Create listening socket
+    int listenSock = createListenSocket(lbPort);
+
+    // 5. Make listening socket non-blocking
+    int flags = fcntl(listenSock, F_GETFL);
+
+    if (flags == -1 ||
+        fcntl(listenSock, F_SETFL,
+              flags | O_NONBLOCK) == -1)
+    {
+        perror("fcntl failed");
+        close(listenSock);
+        return 1;
+    }
+
+    cout << "Load balancer listening on port "
+         << lbPort << endl;
+
+    cout << "Backend server: "
+         << serverHost << ":" << serverPort << endl;
+
+    // 6. Start both threads
+    thread acceptor(acceptLoop, listenSock);
+    thread dispatcher(dispatcherLoop);
+
+    // 7. Wait for both threads to finish
+    acceptor.join();
+    dispatcher.join();
+
+    // 8. Close listening socket
+    close(listenSock);
+
+    // 9. Close remaining pending clients
+    while (!pendingClients.isEmpty())
+    {
+        ClientInfo c = pendingClients.dequeue();
+        close(c.sock);
+    }
+
+    cout << "Load balancer stopped" << endl;
+
     return 0;
 }
