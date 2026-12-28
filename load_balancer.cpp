@@ -394,7 +394,7 @@ bool startServer(int port)
 
     return false;
 }
-int connectToServerWithWakeup()
+int connectToServerWithWakeup() 
 {
     // 1. Try connectToServer(). If it works, return that socket. The server is alive.
     // 2. Otherwise call startServer(). If it fails, return -1.
