@@ -251,7 +251,9 @@ senError: agar server busy hai or already client wait ker re hain or queue me ad
 
 
 A checksum is a small value calculated from data, used to check whether that data has changed or become corrupted.The receiver recalculates and compares it.
+
 CRC-32: A checksum algorithm that produces a 32-bit (4-byte) result.
+
 Status: One byte, 0 for success and 1 for error.
 Payload: The actual message or .tdbg file bytes.
 Response format: status,payload, crc CRC is calculated over status + payload.
@@ -262,6 +264,60 @@ connectToServer will be used by the load balancer to connect to the backend serv
 connectToServer() creates a TCP socket and tries to connect it to the backend server's IP address and port. Unlike createListenSocket(), which waits for incoming connections, this function initiates a connection. We use inet_pton() to convert the server IP into binary format and connect() to establish the TCP connection. If anything fails, we close the socket and return -1. Otherwise, we return the connected socket.
 
 The & tells the shell to start the program in the background, system() executes the shell command, 0 means successful command
+
+startServer creates a command like ./server 5001 & and executes it using system(). The & starts the server in the background so the load balancer can continue running. 
+
+connectToServerWithWakeup first tries connecting to the existing server. If the connection fails, it calls startServer and retries connecting up to 50 times, waiting 100 ms between attempts. If the server becomes available, it returns the connected socket. Otherwise, it returns -1.
+
+
+relayOneClient: connects to the backend server using connectToServerWithWakeup, forwards the client's source code to the server and the servers response back to the client, then closes both sockets.
+
+recv: receives bytes from a socket. Positive means bytes received, 0 means sender finished sending, -1 means error.
+
+relayStream: reusable function for forwarding bytes in either direction. Keeps the last 4 bytes because they contain the checksum. Calculates CRC while forwarding and only sends the checksum if it matches.
+
+memmove(): moves the remaining 4 bytes to the beginning of the buffer so they are preserved for the next recv.
+
+shutdown(SHUT_WR): tells the server that we have finished sending data but keeps the receiving side open so we can receive its response.
+
+acceptLoop: aontinuously accepts incoming client connections and adds them to the pending clients queue.
+
+accept: accepts an incoming connection and returns a new socket for communicating with that client.
+
+
+clientInfo: stores the client's socket, IP address, port and arrival time.
+
+mutex: prevents multiple threads from accessing and modifying the queue simultaneously.
+
+lock_guard: automatically locks and unlocks the mutex within its scope.
+
+Queue limit: maximum eight pending clients. If the queue is full, send an error and close the new client's socket.
+
+Acceptor thread: only accepts and queues clients. It does not communicate with the backend server.
+
+dispatcherLoop(): Continuously removes clients from the pending queue and processes them in FIFO order.
+
+
+found: Boolean variable that tells us whether a client was successfully dequeued.
+
+usleep(10000): Pauses the thread for 10 milliseconds when the queue is empty to avoid unnecessary CPU usage.
+
+difftime: Calculates the client's waiting time in seconds.
+
+waiting limit: if a client has waited for more than 30 seconds, close its socket without processing it.
+
+mutex only locked while accessing the queue, not while processing clients.
+
+relayOneClient: handles one client's complete communication with the backend server.
+
+signal handler: Handles Ctrl + C by setting flag = 0.
+
+thread: Starts a function in a separate thread.
+
+join: Waits for a thread to finish execution.
+
+Cleanup: Closes the listening socket and all remaining pending client sockets before exiting.
+
 
 
 
