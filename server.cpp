@@ -20,8 +20,20 @@
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
-
 #include <sstream>
+
+#include <cstdlib>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <signal.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <sys/time.h>
+
+#include "helper.h"
+
+
 using namespace std;
 
 // ---- Constants ----
@@ -33,6 +45,9 @@ const int32_t MAX_PATCHES = MAX_FUNCS * 4;
 const uint64_t MAX_SOURCE_BYTES = 15ULL * 1024 * 1024; // sanity cap on the declared file length
 [[maybe_unused]] const int32_t IO_BUFFER_SIZE = 64 * 1024;                  // fixed buffer for streaming to/from disk
 [[maybe_unused]] const int32_t SOCKET_TIMEOUT_SEC = 5;                      // TODO: apply as SO_RCVTIMEO so a deadclient can't hang the server forever
+
+
+volatile sig_atomic_t flag = 1;
 
 // ---- Custom data structures
 
@@ -227,6 +242,8 @@ public:
         return stepCount;
 
     }
+    ~Timeline();
+
 };
 
 // Core structs
@@ -250,6 +267,27 @@ struct Snapshot
     Frame callStack[MAX_STACK_DEPTH];
     int32_t stackDepth;
 };
+
+Timeline::~Timeline()
+{
+    TimelineNode *current = head;
+
+    while (current != nullptr)
+    {
+        TimelineNode *nextNode = current->next;
+
+        delete current->data;
+        delete current;
+
+        current = nextNode;
+    }
+
+    head = nullptr;
+    tail = nullptr;
+    stepCount = 0;
+}
+
+
 
 void writeInt32(FILE *f, int32_t value);
 void writeInt64(FILE *f, int64_t value);
@@ -276,17 +314,6 @@ void writeHeader(FILE *f, const TTDBHeader &h)
 
 }
 
-// resolve.bin - bookkeeping
-struct FuncEntry
-{
-    string funcName;
-    int64_t byteOffsetInResolveBin; // where this function's FUNC header record sits
-};
-struct PendingPatch
-{
-    int64_t byteOffsetOfOffsetField; // where in resolve.bin to seek back and overwrite
-    string targetFuncName;
-};
 
 
 
@@ -787,6 +814,23 @@ int32_t getValue(Frame &frame, const string &operand)
     }
 }
 
+
+
+
+
+// PHASE 2 MODIFICATION:
+//
+// Phase 1 mein program error ke baad terminate ho jata tha.
+// Ab server continuously multiple requests handle karega.
+//
+// Isliye execution logic ko try block mein rakha hai.
+// Agar koi exception aaye to catch block file close karega
+// aur error handleClient ko pass kar dega.
+//
+// Agar execution successful ho to end mein file close hogi.
+// Dono cases mein file sirf aik baar close hogi.
+//
+// Baqi Phase 1 execution logic same rakhi hai.
 void executeProgram(const char *resolveBinPath, int64_t mainOffset, Timeline &timeline)
 {
 
@@ -795,265 +839,277 @@ void executeProgram(const char *resolveBinPath, int64_t mainOffset, Timeline &ti
     if (f == nullptr){
         throw runtime_error("Cannot open resolve.bin");
     }
-    // initialize the call stack
-    Stack<Frame> callStack;
-    // make the main frame
-    Frame mainFrame{};
-    mainFrame.func_name = "main";
-    mainFrame.argc = 0;
-    mainFrame.localCount = 0;
-    mainFrame.returnLine = -1;
-    // push main frame on the call stack
-    callStack.push(mainFrame);
 
-    int64_t pc=mainOffset;
+    try
+    {
+        // initialize the call stack
+        Stack<Frame> callStack;
 
-    // boundNames[d][i] = name of the caller's variable passed as the i-th argument
-    // to the frame sitting at stack index d (0 = main, which never has any)
-    string boundNames[MAX_STACK_DEPTH][MAX_VARS_PER_FRAME];
+        // make the main frame
+        Frame mainFrame{};
+        mainFrame.func_name = "main";
+        mainFrame.argc = 0;
+        mainFrame.localCount = 0;
+        mainFrame.returnLine = -1;
 
-    while(!callStack.isEmpty()){
+        // push main frame on the call stack
+        callStack.push(mainFrame);
 
-        //move kerenge instruction per jo execute kerni:
-        if (fseek(f, static_cast<long>(pc), SEEK_SET) != 0){
-            fclose(f);
-            throw runtime_error("Failed to seek instruction");
-        }
+        int64_t pc = mainOffset;
 
-        string line;
-        int64_t recordOffset = readResolveRecord(f, line);
+        // boundNames[d][i] = name of the caller's variable passed as the i-th argument
+        // to the frame sitting at stack index d (0 = main, which never has any)
+        string boundNames[MAX_STACK_DEPTH][MAX_VARS_PER_FRAME];
 
-        if (recordOffset == -1){
-            fclose(f);
-            throw runtime_error("Failed to read instruction");
-        }
+        while (!callStack.isEmpty()){
 
-        //ab ftell point kerega agle recor dko
-
-        long nextPosition =ftell(f);
-        if(nextPosition <0){
-            fclose(f);
-            throw runtime_error("failed to get next position");
-        }
-        
-        int64_t nextPc = static_cast<int64_t>(nextPosition);
-
-        Token tokens[MAX_TOKENS];
-        int32_t tokenCount = tokenizeLine(line, tokens, MAX_TOKENS);
-
-        if (tokenCount == 0){       
-            pc = nextPc;
-            continue;
-        }
-
-        string keyword = tokens[0].text;
-
-        Frame &current = callStack.peek();
-
-        if (keyword == "func"){
-
-        // The frame was already created by main initialization
-        // or by a call instruction.
-            if (tokenCount < 2 || tokens[1].text != current.func_name){
-                throw runtime_error("Unexpected function header");
-            }
-        }
-
-        else if (keyword == "set"){
-
-            if (tokenCount != 3){
-                throw runtime_error("Invalid set instruction");
+            // move kerenge instruction per jo execute kerni:
+            if (fseek(f, static_cast<long>(pc), SEEK_SET) != 0){
+                throw runtime_error("Failed to seek instruction");
             }
 
-            string name = tokens[1].text;
-            int32_t value = getValue(current, tokens[2].text);
+            string line;
+            int64_t recordOffset = readResolveRecord(f, line);
 
-            Variable *v = findVariable(current, name);
-
-            if (v != nullptr){
-
-                v->value = value;
+            if (recordOffset == -1){
+                throw runtime_error("Failed to read instruction");
             }
+
+            // ab ftell point kerega agle record ko
+
+            long nextPosition = ftell(f);
+
+            if (nextPosition < 0){
+                throw runtime_error("failed to get next position");
+            }
+
+            int64_t nextPc = static_cast<int64_t>(nextPosition);
+
+            Token tokens[MAX_TOKENS];
+            int32_t tokenCount = tokenizeLine(line, tokens, MAX_TOKENS);
+
+            if (tokenCount == 0){
+                pc = nextPc;
+                continue;
+            }
+
+            string keyword = tokens[0].text;
+
+            Frame &current = callStack.peek();
+
+            if (keyword == "func"){
+
+                // The frame was already created by main initialization
+                // or by a call instruction.
+
+                if (tokenCount < 2 || tokens[1].text != current.func_name){
+                    throw runtime_error("Unexpected function header");
+                }
+            }
+
+            else if (keyword == "set"){
+
+                if (tokenCount != 3){
+                    throw runtime_error("Invalid set instruction");
+                }
+
+                string name = tokens[1].text;
+                int32_t value = getValue(current, tokens[2].text);
+
+                Variable *v = findVariable(current, name);
+
+                if (v != nullptr){
+
+                    v->value = value;
+                }
+                else{
+
+                    if (current.localCount >= MAX_VARS_PER_FRAME){
+                        throw runtime_error("Too many local variables");
+                    }
+
+                    current.locals[current.localCount].name = name;
+                    current.locals[current.localCount].value = value;
+                    current.localCount++;
+                }
+            }
+
+            else if (keyword == "add" || keyword == "sub" ||
+                     keyword == "mul" || keyword == "div"){
+
+                if (tokenCount != 3){
+                    throw runtime_error("Invalid arithmetic instruction");
+                }
+
+                Variable *target = findVariable(current, tokens[1].text);
+
+                if (target == nullptr){
+                    throw runtime_error("Undefined target variable");
+                }
+
+                int32_t operand = getValue(current, tokens[2].text);
+
+                int64_t result = target->value;
+
+                if (keyword == "add"){
+                    result += operand;
+                }
+                else if (keyword == "sub"){
+                    result -= operand;
+                }
+                else if (keyword == "mul"){
+                    result *= operand;
+                }
+                else if (keyword == "div"){
+
+                    if (operand == 0){
+                        throw runtime_error("Division by zero");
+                    }
+
+                    result /= operand;
+                }
+
+                if (result < INT32_MIN || result > INT32_MAX){
+                    throw runtime_error("Arithmetic overflow");
+                }
+
+                target->value = static_cast<int32_t>(result);
+            }
+
+            else if (keyword == "call"){
+
+                if (tokenCount < 2){
+                    throw runtime_error("Invalid call instruction");
+                }
+
+                int32_t argumentCount = tokenCount - 2;
+
+                if (argumentCount > MAX_VARS_PER_FRAME){
+                    throw runtime_error("Too many arguments");
+                }
+
+                if (callStack.depth() >= MAX_STACK_DEPTH){
+                    throw runtime_error("Stack overflow");
+                }
+
+                // recordOffset contains the patched function address
+                int64_t targetPc = recordOffset;
+
+                if (targetPc < 0){
+                    throw runtime_error("Invalid call target");
+                }
+
+                // Read the target function's header
+                if (fseek(f, static_cast<long>(targetPc), SEEK_SET) != 0){
+                    throw runtime_error("Cannot seek to called function");
+                }
+
+                string headerLine;
+
+                if (readResolveRecord(f, headerLine) == -1){
+                    throw runtime_error("Failed to read function header");
+                }
+
+                Token headerTokens[MAX_TOKENS];
+
+                int32_t headerCount =
+                    tokenizeLine(headerLine, headerTokens, MAX_TOKENS);
+
+                if (headerCount < 2 ||
+                    headerTokens[0].text != "func" ||
+                    headerTokens[1].text != tokens[1].text){
+
+                    throw runtime_error("Invalid function target");
+                }
+
+                int32_t parameterCount = headerCount - 2;
+
+                if (parameterCount != argumentCount){
+                    throw runtime_error("Argument count mismatch");
+                }
+
+                if (nextPc > INT32_MAX){
+                    throw runtime_error("Return address out of range");
+                }
+
+                Frame newFrame{};
+
+                newFrame.func_name = headerTokens[1].text;
+                newFrame.argc = argumentCount;
+                newFrame.localCount = 0;
+                newFrame.returnLine = static_cast<int32_t>(nextPc);
+
+                for (int32_t i = 0; i < argumentCount; i++){
+
+                    newFrame.argv[i].name = headerTokens[i + 2].text;
+
+                    newFrame.argv[i].value =
+                        getValue(current, tokens[i + 2].text);
+
+                    // depth() is the index the new frame will get after push
+                    boundNames[callStack.depth()][i] = tokens[i + 2].text;
+                }
+
+                callStack.push(newFrame);
+
+                // Jump to the called function's header
+                pc = targetPc;
+            }
+
+            else if (keyword == "func_end"){
+
+                int32_t frameIndex = callStack.depth() - 1;
+
+                Frame finished = callStack.pop();
+
+                if (callStack.isEmpty()){
+                    timeline.record(buildSnapshot(callStack));
+                    break;
+                }
+
+                Frame &caller = callStack.peek();
+
+                for (int32_t i = 0; i < finished.argc; i++){
+
+                    Variable *original =
+                        findVariable(caller, boundNames[frameIndex][i]);
+
+                    if (original != nullptr){
+
+                        // nullptr means a literal was passed
+                        original->value = finished.argv[i].value;
+                    }
+                }
+
+                pc = finished.returnLine;
+            }
+
             else{
-                if (current.localCount >= MAX_VARS_PER_FRAME){
-
-                    throw runtime_error("Too many local variables");
-                }
-
-                current.locals[current.localCount].name = name;
-                current.locals[current.localCount].value = value;
-                current.localCount++;
+                throw runtime_error("Unknown instruction: " + keyword);
             }
+
+            if (keyword != "call" && keyword != "func_end"){
+                pc = nextPc;
+            }
+
+            // save kerenge current call stack state
+            timeline.record(buildSnapshot(callStack));
         }
-        else if (keyword == "add" || keyword == "sub" || keyword == "mul" || keyword == "div"){
-            
-            if (tokenCount != 3){
+    }
+    catch (...)
+    {
+        // Phase 2: close file even if execution fails
+        // server continuously chalega so file open nahi rehni chahiye
 
-                throw runtime_error("Invalid arithmetic instruction");
-            }
+        fclose(f);
 
-            Variable *target = findVariable(current, tokens[1].text);
-
-            if (target == nullptr){
-
-                throw runtime_error("Undefined target variable");
-            }
-
-            int32_t operand = getValue(current, tokens[2].text);
-
-            int64_t result = target->value;
-
-            if (keyword == "add")
-            {
-                result += operand;
-            }
-            else if (keyword == "sub")
-            {
-                result -= operand;
-            }
-            else if (keyword == "mul")
-            {
-                result *= operand;
-            }
-            else if (keyword == "div")
-            {       
-                if (operand == 0)
-                {
-                    throw runtime_error("Division by zero");
-                }
-
-                result /= operand;
-            }
-
-            if (result < INT32_MIN || result > INT32_MAX){
-
-                throw runtime_error("Arithmetic overflow");
-            }
-
-            target->value = static_cast<int32_t>(result);
-        }       
-
-        else if (keyword == "call"){
-
-            if (tokenCount < 2)
-            {
-                throw runtime_error("Invalid call instruction");
-            }
-
-            int32_t argumentCount = tokenCount - 2;
-
-            if (argumentCount > MAX_VARS_PER_FRAME)
-            {
-                throw runtime_error("Too many arguments");
-            }       
-
-            if (callStack.depth() >= MAX_STACK_DEPTH){
-                throw runtime_error("Stack overflow");
-            }
-
-            // recordOffset contains the patched function address.
-            int64_t targetPc = recordOffset;
-
-            if (targetPc < 0){
-
-                throw runtime_error("Invalid call target");
-            }
-
-            // Read the target function's header.
-            if (fseek(f, static_cast<long>(targetPc), SEEK_SET) != 0){
-
-                throw runtime_error("Cannot seek to called function");
-            }
-
-            string headerLine;
-            if (readResolveRecord(f, headerLine) ==-1){
-
-                throw runtime_error("Failed to read function header");
-
-            }
-            Token headerTokens[MAX_TOKENS];
-            int32_t headerCount =
-                tokenizeLine(headerLine, headerTokens, MAX_TOKENS);
-
-            if (headerCount < 2 || headerTokens[0].text != "func" || headerTokens[1].text != tokens[1].text){
-                throw runtime_error("Invalid function target");
-            }
-
-            int32_t parameterCount = headerCount - 2;
-
-            if (parameterCount != argumentCount){
-
-                throw runtime_error("Argument count mismatch");
-            }
-
-            if (nextPc > INT32_MAX){
-
-                throw runtime_error("Return address out of range");
-            }
-
-            Frame newFrame{};
-            newFrame.func_name = headerTokens[1].text;
-            newFrame.argc = argumentCount;
-            newFrame.localCount = 0;
-            newFrame.returnLine = static_cast<int32_t>(nextPc);
-
-            for (int32_t i = 0; i < argumentCount; i++){
-                newFrame.argv[i].name  = headerTokens[i + 2].text;
-                newFrame.argv[i].value = getValue(current, tokens[i + 2].text);
-                // depth() is the index the new frame will get after the push
-                boundNames[callStack.depth()][i] = tokens[i + 2].text;
-            }
-
-            callStack.push(newFrame);
-
-            // Jump to the called function's header.
-            pc = targetPc;
-        }           
-        else if (keyword == "func_end"){
-
-            int32_t frameIndex = callStack.depth() - 1;   // read BEFORE popping
-            Frame finished = callStack.pop();
-
-            if (callStack.isEmpty()){
-                timeline.record(buildSnapshot(callStack));
-                break;
-            }
-
-            Frame &caller = callStack.peek();
-
-            for (int32_t i = 0; i < finished.argc; i++){
-                Variable *original = findVariable(caller, boundNames[frameIndex][i]);
-                if (original != nullptr){   // nullptr = a literal was passed, nothing to write back
-                    original->value = finished.argv[i].value;
-                }
-            }
-            pc = finished.returnLine;
-        }
-        else{
-
-            throw runtime_error("Unknown instruction: " + keyword);
-        }
-
-        if (keyword != "call" && keyword != "func_end"){
-
-            pc = nextPc;
-
-        }
-
-        // save kernge current call stack state
-        timeline.record(buildSnapshot(callStack));
-
+        // pass the error to handleClient
+        throw;
     }
 
-
+    // close file after successful execution
     fclose(f);
-
-    // implementation:
-    // execute line by line, and according to the keyword perform action
 }
-
-
-
 // PASS 0x3: SERIALIZE TIMELINE
 
 //helpers to safely write inro bonary files
@@ -1213,70 +1269,556 @@ void writeTdbg(Timeline &timeline, const char *tdbgPath)
         throw runtime_error("Failed to close .tdbg file");
     }
 }
-// main section
-int32_t main()
+
+
+int createListenSocket(int port)
 {
+    int listenSock = socket(AF_INET, SOCK_STREAM, 0);
 
-    remove("session.tdbg");
-
-    if (!validateProgram("source.bin"))
+    if (listenSock == -1)
     {
-        // send an error response instead of a .tdbg file
-        return 1;
+        perror("socket failed");
+        return -1;
     }
 
-    int64_t mainOffset = resolveProgram("source.bin", "resolve.bin");
+    int opt = 1;
 
-
-    if(mainOffset <0){
-        cout<<"resolver failed"<<endl;
-        return 1;
-
-    }
-
-    Timeline timeline;
-    try
+    if (setsockopt(listenSock, SOL_SOCKET,
+                   SO_REUSEADDR, &opt, sizeof(opt)) == -1)
     {
-        executeProgram("resolve.bin", mainOffset, timeline);
-        writeTdbg(timeline, "session.tdbg");
+        perror("setsockopt failed");
+        close(listenSock);
+        return -1;
     }
-    catch (const exception &e)
+
+    sockaddr_in address{};
+
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+
+    if (::bind(listenSock, (sockaddr*)&address,
+               sizeof(address)) == -1)
     {
-        cout << "error: " << e.what() << endl;
-        return 1;
+        perror("bind failed");
+        close(listenSock);
+        return -1;
     }
 
-    cout << "session.tdbg generated successfully!" << endl;
-    cout << "Total snapshots: " << timeline.getStepCount() << endl;
-    return 0;
+    if (listen(listenSock, 16) == -1)
+    {
+        perror("listen failed");
+        close(listenSock);
+        return -1;
+    }
 
+    return listenSock;
+}
+
+
+bool sendAll(int sock, const char *buf, size_t n)
+{
+    size_t totalSent = 0;
+
+    while (totalSent < n)
+    {
+        ssize_t sent = send(sock,
+                            buf + totalSent,
+                            n - totalSent,
+                            0);
+
+        if (sent < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+
+            return false;
+        }
+
+        if (sent == 0)
+        {
+            return false;
+        }
+
+        totalSent += sent;
+    }
+
+    return true;
+}
+
+
+bool sendChecksum(int sock, uint32_t crc)
+{
+    crc = crc ^ 0xFFFFFFFFu;
+
+    unsigned char checksum[4];
+
+    for (int i = 0; i < 4; i++)
+    {
+        checksum[i] = (crc >> (8 * i)) & 0xFF;
+    }
+
+    return sendAll(sock, (const char*)checksum, 4);
+}
+
+bool sendError(int sock, const string &message)
+{
+    unsigned char status = 1;
+
+    uint32_t crc = 0xFFFFFFFFu;
+
+    crc = crc32Update(crc, &status, 1);
+
+    crc = crc32Update(
+        crc,
+        (const unsigned char*)message.data(),
+        message.size()
+    );
+
+    if (!sendAll(sock, (const char*)&status, 1))
+    {
+        return false;
+    }
+
+    if (!sendAll(sock, message.data(), message.size()))
+    {
+        return false;
+    }
+
+    return sendChecksum(sock, crc);
+}
+
+
+bool receiveSource(int sock, const char *sourcePath)
+{
+    ofstream out(sourcePath, ios::binary | ios::trunc);
+
+    if (!out.is_open())
+    {
+        return false;
+    }
+
+    char buffer[IO_BUFFER_SIZE + 4];
+
+    size_t held = 0;
+    uint64_t sourceBytes = 0;
+
+    uint32_t crc = 0xFFFFFFFFu;
+
+    bool statusReceived = false;
+    bool success = true;
+
+    while (true)
+    {
+        ssize_t received = recv(
+            sock,
+            buffer + held,
+            IO_BUFFER_SIZE,
+            0
+        );
+
+        if (received < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+
+            success = false;
+            break;
+        }
+
+        if (received == 0)
+        {
+            break;
+        }
+
+        size_t total = held + received;
+
+        if (total > 4)
+        {
+            size_t bodySize = total - 4;
+
+            crc = crc32Update(
+                crc,
+                (const unsigned char*)buffer,
+                bodySize
+            );
+
+            size_t start = 0;
+
+            // First byte is the status
+            if (!statusReceived)
+            {
+                if (buffer[0] != 0)
+                {
+                    success = false;
+                    break;
+                }
+
+                statusReceived = true;
+                start = 1;
+            }
+
+            // Remaining bytes belong to source file
+            size_t bytesToWrite = bodySize - start;
+
+            sourceBytes += bytesToWrite;
+
+            if (sourceBytes > MAX_SOURCE_BYTES)
+            {
+                success = false;
+                break;
+            }
+
+            out.write(buffer + start, bytesToWrite);
+
+            if (!out)
+            {
+                success = false;
+                break;
+            }
+
+            // Preserve last 4 bytes
+            memmove(buffer, buffer + bodySize, 4);
+
+            held = 4;
+        }
+        else
+        {
+            held = total;
+        }
+    }
+
+    // Check that message is complete
+    if (held != 4 || !statusReceived)
+    {
+        success = false;
+    }
+
+    // Verify checksum
+    if (success)
+    {
+        crc = crc ^ 0xFFFFFFFFu;
+
+        uint32_t receivedCRC = 0;
+
+        for (int i = 0; i < 4; i++)
+        {
+            receivedCRC |=
+                (uint32_t)(unsigned char)buffer[i]
+                << (8 * i);
+        }
+
+        if (crc != receivedCRC)
+        {
+            success = false;
+        }
+    }
+
+    out.close();
+
+    if (!out)
+    {
+        success = false;
+    }
+
+    // Delete incomplete or corrupted source file
+    if (!success)
+    {
+        remove(sourcePath);
+    }
+
+    return success;
 }
 
 
 
-// int32_t main()
-// {
-//     cout << "Program started!" << endl ;
+bool sendDebugFile(int sock, const char *filePath)
+{
+    ifstream in(filePath, ios::binary);
 
-//     bool valid = validateProgram("source.bin");
+    if (!in.is_open())
+    {
+        return sendError(sock, "cannot open debug file");
+    }
 
-//     cout << "Validation result = " << valid << endl;
+    unsigned char status = 0;
 
-//     if (!valid)
-//     {
-//         cout << "Validation failed!" << endl;
-//         return 1;
-//     }
+    uint32_t crc = 0xFFFFFFFFu;
 
-//     int64_t mainOffset = resolveProgram("source.bin", "resolve.bin");
+    crc = crc32Update(crc, &status, 1);
 
-//     cout << "mainOffset = " << mainOffset << endl;
+    // Send success status
+    if (!sendAll(sock, (const char*)&status, 1))
+    {
+        return false;
+    }
 
-//     if (mainOffset < 0)
-//     {
-//         cout << "Resolver failed!" << endl;
-//         return 1;
-//     }
+    char buffer[IO_BUFFER_SIZE];
 
-//     return 0;
-//}
+    // Read and send file in chunks
+    while (true)
+    {
+        in.read(buffer, IO_BUFFER_SIZE);
+
+        streamsize bytesRead = in.gcount();
+
+        if (bytesRead > 0)
+        {
+            crc = crc32Update(
+                crc,
+                (const unsigned char*)buffer,
+                bytesRead
+            );
+
+            if (!sendAll(sock, buffer, bytesRead))
+            {
+                return false;
+            }
+        }
+
+        if (in.bad())
+        {
+            return false;
+        }
+
+        if (in.eof())
+        {
+            break;
+        }
+
+        if (in.fail())
+        {
+            return false;
+        }
+    }
+
+    // Send final checksum
+    return sendChecksum(sock, crc);
+}
+
+
+
+
+bool setSocketTimeout(int sock)
+{
+    timeval timeout{};
+
+    timeout.tv_sec = SOCKET_TIMEOUT_SEC;
+    timeout.tv_usec = 0;
+
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == -1)
+    {
+        return false;
+    }
+
+    if (setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == -1)
+    {
+        return false;
+    }
+
+    return true;
+}
+
+
+void handleClient(int clientSock)
+{
+    // Remove previous generated files
+    remove("resolve.bin");
+    remove("session.tdbg");
+
+    // 1. Receive source file
+    if (!receiveSource(clientSock, "source.bin"))
+    {
+        sendError(clientSock,
+                  "upload failed or checksum mismatch");
+
+        return;
+    }
+
+    cout << "Source file received successfully" << endl;
+
+    try
+    {
+        // 2. PASS 0x0: Validation
+        if (!validateProgram("source.bin"))
+        {
+            sendError(clientSock,
+                      "source validation failed");
+
+            return;
+        }
+
+        // 3. PASS 0x1: Resolution
+        int64_t mainOffset = resolveProgram(
+            "source.bin",
+            "resolve.bin"
+        );
+
+        if (mainOffset < 0)
+        {
+            sendError(clientSock,
+                      "resolver failed");
+
+            return;
+        }
+
+        // 4. PASS 0x2: Execution
+        Timeline timeline;
+
+        executeProgram(
+            "resolve.bin",
+            mainOffset,
+            timeline
+        );
+
+        // 5. PASS 0x3: Serialization
+        writeTdbg(timeline, "session.tdbg");
+
+        cout << "session.tdbg generated successfully!"
+             << endl;
+
+        cout << "Total snapshots: "
+             << timeline.getStepCount() << endl;
+    }
+    catch (const exception &e)
+    {
+        cout << "Error: " << e.what() << endl;
+
+        sendError(clientSock, e.what());
+
+        return;
+    }
+
+    // 6. Send generated debug file
+    if (!sendDebugFile(clientSock, "session.tdbg"))
+    {
+        cout << "Failed to send debug file" << endl;
+        return;
+    }
+
+    cout << "Response sent successfully" << endl;
+}
+
+
+void handler(int sig)
+{
+    flag = 0;
+}
+
+
+int main(int argc, char *argv[])
+{
+    // 1. Check command-line arguments
+    if (argc != 2)
+    {
+        cout << "Usage: ./server <port>" << endl;
+        return 1;
+    }
+
+    int port = atoi(argv[1]);
+
+    if (port <= 0 || port > 65535)
+    {
+        cout << "Invalid port" << endl;
+        return 1;
+    }
+
+    // 2. Register signal handlers
+    signal(SIGINT, handler);
+    signal(SIGPIPE, SIG_IGN);
+
+    // 3. Create listening socket
+    int listenSock = createListenSocket(port);
+
+    if (listenSock == -1)
+    {
+        return 1;
+    }
+
+    // 4. Make listening socket non-blocking
+    int flags = fcntl(listenSock, F_GETFL);
+
+    if (flags == -1 ||
+        fcntl(listenSock, F_SETFL,
+              flags | O_NONBLOCK) == -1)
+    {
+        perror("fcntl failed");
+        close(listenSock);
+        return 1;
+    }
+
+    cout << "Server listening on port "
+         << port << endl;
+
+    // 5. Accept connections continuously
+    while (flag)
+    {
+        sockaddr_in clientAddress{};
+
+        socklen_t addressLength =
+            sizeof(clientAddress);
+
+        int clientSock = accept(
+            listenSock,
+            (sockaddr*)&clientAddress,
+            &addressLength
+        );
+
+        if (clientSock == -1)
+        {
+            if (errno == EAGAIN ||
+                errno == EWOULDBLOCK)
+            {
+                usleep(10000);
+                continue;
+            }
+
+            if (flag && errno != EINTR)
+            {
+                perror("accept failed");
+            }
+
+            continue;
+        }
+
+        // Make sure connected socket is blocking
+        int clientFlags = fcntl(clientSock, F_GETFL);
+
+        if (clientFlags == -1 ||
+            fcntl(clientSock, F_SETFL,
+                  clientFlags & ~O_NONBLOCK) == -1)
+        {
+            close(clientSock);
+            continue;
+        }
+
+        // 6. Set socket timeouts
+        if (!setSocketTimeout(clientSock))
+        {
+            perror("setsockopt failed");
+            close(clientSock);
+            continue;
+        }
+
+        cout << "Load balancer connected" << endl;
+
+        // 7. Process request
+        handleClient(clientSock);
+
+        // 8. Close client connection
+        close(clientSock);
+
+        cout << "Connection closed" << endl;
+    }
+
+    // 9. Close server socket
+    close(listenSock);
+
+    cout << "Server stopped" << endl;
+
+    return 0;
+}
