@@ -495,46 +495,60 @@ bool relayStream(int fromSock, int toSock)
 }
 
 
+void closeAfterError(int sock)
+{
+    // we are done sending, but the client may still be uploading.
+    // if we close() now, the connection resets and the client can lose our error message.
+    // so read and throw away its remaining bytes first (2 seconds max).
+    shutdown(sock, SHUT_WR);
+    setSocketTimeout(sock, 1);
+
+    char junk[4096];
+    time_t start = time(nullptr);
+
+    while (time(nullptr) - start < 2 && recv(sock, junk, sizeof(junk), 0) > 0)
+    {
+    }
+
+    close(sock);
+}
 
 void relayOneClient(ClientInfo &c)
 {
     int clientSock = c.sock;
 
-    // 1. Connect to backend server
+    // 1. Connect to backend server (start it if it is down)
     int serverSock = connectToServerWithWakeup();
 
     if (serverSock == -1)
     {
-        sendError(clientSock,
-                  "backend server failed to start");
-
-        close(clientSock);
+        sendError(clientSock, "backend server failed to start");
+        closeAfterError(clientSock);
         return;
     }
+
+    // server may need time to run the program, so give it longer
+    setSocketTimeout(serverSock, 30);
 
     // 2. Forward source from client to server
     if (!relayStream(clientSock, serverSock))
     {
         close(serverSock);
-
-        sendError(clientSock,
-                  "upload failed or checksum mismatch");
-
-        close(clientSock);
+        sendError(clientSock, "upload failed or checksum mismatch");
+        closeAfterError(clientSock);
         return;
     }
 
     // 3. Tell server that upload is complete
-    if (shutdown(serverSock, SHUT_WR) == -1)
-    {
-        close(serverSock);
-        sendError(clientSock, "backend connection failed");
-        close(clientSock);
-        return;
-    }
+    shutdown(serverSock, SHUT_WR);
 
     // 4. Forward server's response to client
-    relayStream(serverSock, clientSock);
+    // if the checksum is wrong, relayStream does not send the trailer,
+    // so the client will reject the reply by itself
+    if (!relayStream(serverSock, clientSock))
+    {
+        cout << "Reply from server was incomplete or corrupted" << endl;
+    }
 
     // 5. Close both connections
     close(serverSock);
@@ -542,11 +556,10 @@ void relayOneClient(ClientInfo &c)
 }
 
 
-
-
 // =============================================================================================
 // PART 3: THE TWO THREADS
 // =============================================================================================
+
 
 
 void acceptLoop(int listenSock)
@@ -579,16 +592,15 @@ void acceptLoop(int listenSock)
             continue;
         }
 
-        // 2. Set close-on-exec for Mac
-        int flags = fcntl(clientSock, F_GETFD);
+        // 2. Set close-on-exec, so ./server does not inherit this socket
+        fcntl(clientSock, F_SETFD, FD_CLOEXEC);
 
-        if (flags == -1 ||
-            fcntl(clientSock, F_SETFD,
-                  flags | FD_CLOEXEC) == -1)
-        {
-            close(clientSock);
-            continue;
-        }
+        // On Mac the new socket copies O_NONBLOCK from listenSock, so turn it off
+        int flags = fcntl(clientSock, F_GETFL);
+        fcntl(clientSock, F_SETFL, flags & ~O_NONBLOCK);
+
+        // A silent client must not block the dispatcher forever
+        setSocketTimeout(clientSock, CLIENT_TIMEOUT_SEC);
 
         // 3. Store client information
         ClientInfo c;
@@ -614,14 +626,11 @@ void acceptLoop(int listenSock)
         // 5. Reject client if queue is full
         if (!accepted)
         {
-            sendError(clientSock,
-                      "server busy, try again later");
-
-            close(clientSock);
+            sendError(clientSock, "server busy, try again later");
+            closeAfterError(clientSock);
         }
     }
 }
-
 
 
 void dispatcherLoop()
@@ -713,16 +722,14 @@ int main(int argc, char *argv[])
     cout << "Load balancer listening on port "
          << lbPort << endl;
 
-    cout << "Backend server: "
-         << serverHost << ":" << serverPort << endl;
-
-    // 6. Start both threads
+    cout << "Backend server: " << serverHost << ":" << serverPort << endl;
+    // 6. Acceptor runs in its own thread, dispatcher runs here in the main thread
     thread acceptor(acceptLoop, listenSock);
-    thread dispatcher(dispatcherLoop);
+    dispatcherLoop();
 
-    // 7. Wait for both threads to finish
+    // 7. Ctrl+C was pressed: wait for the acceptor to finish too
     acceptor.join();
-    dispatcher.join();
+
 
     // 8. Close listening socket
     close(listenSock);
