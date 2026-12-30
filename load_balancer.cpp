@@ -57,6 +57,7 @@ const int LISTEN_BACKLOG = 16;             // connections the OS holds until acc
 const int MAX_PENDING_CLIENTS = 8;         // clients allowed to wait in our queue. More than this get "server busy".
 const int STARTUP_MAX_ATTEMPTS = 50;       // after starting the server, how many times we try to connect
 const int STARTUP_POLL_INTERVAL_MS = 100;  // wait between those tries (50 x 100 ms = 5 seconds in total)
+const int CLIENT_TIMEOUT_SEC = 5;          // silent client is dropped after this
 int lbPort = 5000;
 string serverHost = "127.0.0.0";
 int serverPort = 5001;
@@ -166,7 +167,7 @@ struct ClientInfo
 // The queue is used by two threads, so every use of it must be inside queueMutex.
 Queue<ClientInfo> pendingClients;
 mutex queueMutex;
-sig_atomic_t flag = 1;
+volatile sig_atomic_t flag = 1;
 
 
 // ---- Basic socket helpers ----
