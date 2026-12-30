@@ -38,6 +38,9 @@ const char *PROMPT = "ttdb> ";
 
 const char *TDBG_FILE = "ttdb_last.tdbg"; // where the downloaded .tdbg is saved
 const int MAX_JUMP = 1000000000;          // biggest n accepted by jmp
+
+const int MAX_NAME_LENGTH = 16 * 1024 * 1024; // a longer name means a damaged file
+
 const int REPLY_TIMEOUT_SEC = 30;         // how long we wait for a reply
 string LB_HOST = "127.0.0.1";
 int LB_PORT = 5000;
@@ -46,17 +49,16 @@ int LB_PORT = 5000;
 // ---- Structs only the client needs ----
 struct TdbgReader
 {
-    ssize_t file_index;
+    FILE *file;            // the open .tdbg file
     TTDBHeader header;
-    vector<int64_t> index;
+    vector<int64_t> index; // index[i] = where snapshot i starts in the file
 };
 struct DebugSession
 {
-    int active_flag;     // false until a "start" has worked
+    bool active;         // false until a "start" has worked
     TdbgReader reader;   // the .tdbg file stays open for the whole session
-    int64_t currentStep; 
+    int64_t currentStep; // starts from 0, but we show it to the user from 1
 };
-
 // =============================================================================================
 // PART A: TALKING TO THE LOAD BALANCER
 // =============================================================================================
@@ -335,15 +337,156 @@ bool requestDebugFile(const char *host, int port, const string &sourcePath,
 // The index lets us jump straight to any step without reading the steps before it.
 // =============================================================================================
 
-bool openTdbg(const char *path, TdbgReader &r)
+bool readInt32(FILE *f, int32_t &value)
 {
+    return fread(&value, sizeof(value), 1, f) == 1;
 }
+
+bool readInt64(FILE *f, int64_t &value)
+{
+    return fread(&value, sizeof(value), 1, f) == 1;
+}
+
+bool readString(FILE *f, string &text)
+{
+    // a string is saved as [length: 4 bytes][characters]
+    int32_t length;
+
+    if (!readInt32(f, length) || length < 0 || length > MAX_NAME_LENGTH)
+    {
+        return false;
+    }
+
+    text.resize(length);
+
+    return length == 0 || fread(&text[0], 1, length, f) == (size_t)length;
+}
+
+bool readVariables(FILE *f, Variable vars[], int32_t count)
+{
+    // a wrong count means a damaged file, and it would go outside the array
+    if (count < 0 || count > MAX_VARS_PER_FRAME)
+    {
+        return false;
+    }
+
+    for (int32_t i = 0; i < count; i++)
+    {
+        if (!readString(f, vars[i].name) || !readInt32(f, vars[i].value))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool readFrame(FILE *f, Frame &frame)
+{
+    // same order as writeFrame() in the server
+    return readString(f, frame.func_name) &&
+           readInt32(f, frame.argc) &&
+           readVariables(f, frame.argv, frame.argc) &&
+           readInt32(f, frame.returnLine) &&
+           readInt32(f, frame.localCount) &&
+           readVariables(f, frame.locals, frame.localCount);
+}
+
 void closeTdbg(TdbgReader &r)
 {
-    // Free r.index and close the file.
+    if (r.file != nullptr)
+    {
+        fclose(r.file);
+    }
+
+    r.file = nullptr;
+    r.index.clear();
 }
+
+bool openTdbg(const char *path, TdbgReader &r)
+{
+    r.file = fopen(path, "rb");
+
+    if (r.file == nullptr)
+    {
+        return false;
+    }
+
+    // 1. Read the header one field at a time, because the server wrote it like that
+    //    (reading the whole struct would also read padding bytes that are not in the file)
+    bool ok = fread(r.header.magic, 1, 4, r.file) == 4 &&
+              readInt32(r.file, r.header.version) &&
+              readInt32(r.file, r.header.stepCount) &&
+              readInt64(r.file, r.header.indexOffset);
+
+    // 2. Is it really our file?
+    if (!ok ||
+        memcmp(r.header.magic, "TTDB", 4) != 0 ||
+        r.header.version != 1 ||
+        r.header.stepCount <= 0)
+    {
+        closeTdbg(r);
+        return false;
+    }
+
+    // 3. The index is the last thing in the file, so its size must match exactly
+    fseek(r.file, 0, SEEK_END);
+    int64_t fileSize = ftell(r.file);
+    int64_t indexSize = (int64_t)r.header.stepCount * 8;
+
+    if (r.header.indexOffset < 0 || r.header.indexOffset != fileSize - indexSize)
+    {
+        closeTdbg(r);
+        return false;
+    }
+
+    // 4. Read the index
+    fseek(r.file, r.header.indexOffset, SEEK_SET);
+    r.index.resize(r.header.stepCount);
+
+    for (int32_t i = 0; i < r.header.stepCount; i++)
+    {
+        if (!readInt64(r.file, r.index[i]))
+        {
+            closeTdbg(r);
+            return false;
+        }
+    }
+
+    return true;
+}
+
 Snapshot *readSnapshotAt(TdbgReader &r, int32_t step)
 {
+    if (step < 0 || step >= r.header.stepCount)
+    {
+        return nullptr;
+    }
+
+    // The index tells where this snapshot starts, so jump straight to it
+    if (fseek(r.file, r.index[step], SEEK_SET) != 0)
+    {
+        return nullptr;
+    }
+
+    // Snapshot is big, so it is made with new. The caller must delete it.
+    Snapshot *snap = new Snapshot;
+
+    bool ok = readInt32(r.file, snap->stackDepth) &&
+              snap->stackDepth >= 0 &&
+              snap->stackDepth <= MAX_STACK_DEPTH;
+
+    for (int32_t i = 0; ok && i < snap->stackDepth; i++)
+    {
+        ok = readFrame(r.file, snap->callStack[i]);
+    }
+
+    if (!ok)
+    {
+        delete snap;
+        return nullptr;
+    }
+
+    return snap;
 }
 
 // =============================================================================================
@@ -353,12 +496,19 @@ Snapshot *readSnapshotAt(TdbgReader &r, int32_t step)
 
 void initSession(DebugSession &s)
 {
-   
+    s.active = false;
+    s.reader.file = nullptr;
+    s.currentStep = 0;
 }
+
 void closeSession(DebugSession &s)
 {
-    // If active, call closeTdbg(s.reader). Then set active = false.
-    // Called when the user types quit and when the input ends.
+    if (s.active)
+    {
+        closeTdbg(s.reader);
+    }
+
+    s.active = false;
 }
 
 // =============================================================================================
@@ -435,10 +585,47 @@ int main(int argc, char *argv[])
 
     string error;
 
-    if (requestDebugFile(LB_HOST.c_str(), LB_PORT, "source.bin", TDBG_FILE, error))
+    
+        if (requestDebugFile(LB_HOST.c_str(), LB_PORT, "source.bin", TDBG_FILE, error))
+    {
         cout << "Saved " << TDBG_FILE << endl;
+
+        TdbgReader reader;
+
+        if (!openTdbg(TDBG_FILE, reader))
+        {
+            cout << "damaged .tdbg file" << endl;
+            return 1;
+        }
+
+        cout << "Total steps: " << reader.header.stepCount << endl;
+
+        for (int32_t i = 0; i < reader.header.stepCount; i++)
+        {
+            Snapshot *snap = readSnapshotAt(reader, i);
+
+            if (snap == nullptr)
+            {
+                cout << "cannot read step " << i + 1 << endl;
+                break;
+            }
+
+            cout << "step " << i + 1 << ": stack depth " << snap->stackDepth;
+
+            if (snap->stackDepth > 0)
+            {
+                cout << ", running " << snap->callStack[0].func_name;
+            }
+
+            cout << endl;
+            delete snap;
+        }
+
+        closeTdbg(reader);
+    }
     else
         cout << "Error: " << error << endl;
 
     return 0;
 }
+
