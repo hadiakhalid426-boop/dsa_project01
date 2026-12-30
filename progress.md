@@ -398,4 +398,16 @@ requestDebugFile: file check, connect, upload, download. upload fail ho phir bhi
 
 
 
+Part C and D: session and commands
+
+DebugSession yaad rakhta hai ke file open hai ya nahi and hum kis step per hain.
+
+next, prv, jmp sab moveBy(delta) use kerte hain: next = +1, prv = -1, jmp = +n ya -n. range se bahar ho to wahin rehte hain and message print hota hai.
+
+cmdStart: pehle temp file mein download, phir open kerke check, phir purani session replace. is tarha download fail ho to old session safe rehta hai.
+
+
+
+
+
 
