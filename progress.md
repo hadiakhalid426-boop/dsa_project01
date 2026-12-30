@@ -321,13 +321,43 @@ Cleanup: Closes the listening socket and all remaining pending client sockets be
 
 
 
+PHASE 2 - SERVER NETWORKING
+
+Added a destructor to Timeline because now the server will process multiple requests instead of exiting after one program.
+
+created a listening socket so the server can accept connections from the load balancer.
+
+implemented sendAll to make sure all bytes are sent.
+
+Made sendChecksum a separate function because both error messages and debug files need a checksum. sendError sends status 1, the error message and CRC32. receiveSource receives the source file in chunks instead of loading the whole file into memory.
+
+Kept the last 4 bytes separately for checksum verification, similar to the load balancer. The first byte is the status, so it is included in CRC calculation but not written into source.bin. if the received file is corrupted or incomplete, it is deleted.
+
+
+sendDebugFile sends status 0, the generated tdbg file in chunks and the final checksum. used the same CRC32 algorithm and byte order in both the load balancer and server.
 
 
 
+SERVER COMPLETION
+Fixed file cleanup in executeProgram so that the file is closed even if execution throws an error.
 
+Added a signal handler to stop the server using Ctrl+C.
 
+Added send and receive timeouts so an inactive connection does not block the server forever.
 
+Implemented handleClient to combine Phase 1 processing with Phase 2 networking.
 
+If any pass fails, the server sends an error response instead of a tdbg file.
+
+If all passes succeed, session.tdbg is sent back to the load balancer with its checksum.
+
+Replaced the old main function with a continuous listening loop.
+
+The server processes one request at a time and closes the connection after sending its response.
+
+The Timeline destructor releases snapshots after every request so memory does not keep accumulating.
+
+Used a non-blocking listening socket so the server can check the shutdown flag regularly.
 
 
 
