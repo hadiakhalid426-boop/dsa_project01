@@ -22,51 +22,26 @@
 #include <signal.h>
 #include <vector>
 #include <sys/socket.h>
+
+#include <fstream>
+#include <sstream>
+#include <cerrno>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+
 #include "helper.h"
 using namespace std;
 
 // ---- Constants ----
 const char *PROGRAM_NAME = "ttdb";
 const char *PROMPT = "ttdb> ";
-const int IO_BUFFER_SIZE = 64 * 1024;     // fixed buffer for streaming files to and from the socket
+
 const char *TDBG_FILE = "ttdb_last.tdbg"; // where the downloaded .tdbg is saved
 const int MAX_JUMP = 1000000000;          // biggest n accepted by jmp
-string LB_HOST = "127.0.0.0";
+const int REPLY_TIMEOUT_SEC = 30;         // how long we wait for a reply
+string LB_HOST = "127.0.0.1";
 int LB_PORT = 5000;
 
-// These two must be the same as in Phase 1
-
-const int MAX_VARS_PER_FRAME = 16;
-const int MAX_STACK_DEPTH = 64;
-
-
-// ---- Structs (same as Phase 1, so the file can be read back exactly as it was written) ----
-struct Variable
-{
-    string name;
-    int32_t value;
-};
-struct Frame
-{
-    string func_name;
-    int32_t argc;
-    Variable argv[MAX_VARS_PER_FRAME];
-    int32_t returnLine;
-    Variable locals[MAX_VARS_PER_FRAME];
-    int32_t localCount;
-};
-struct Snapshot
-{
-    Frame callStack[MAX_STACK_DEPTH];
-    int32_t stackDepth;
-};
-struct TTDBHeader 
-{
-    char magic[4]; // "TTDB"
-    int32_t version;
-    int32_t stepCount;
-    int64_t indexOffset;
-};
 
 // ---- Structs only the client needs ----
 struct TdbgReader
@@ -86,35 +61,271 @@ struct DebugSession
 // PART A: TALKING TO THE LOAD BALANCER
 // =============================================================================================
 
-bool recvAll(int sock, char *buf, size_t n)
+// Holds back the last 4 bytes, because we only know they are
+// the checksum when the stream ends.
+
+class TrailerChecker
 {
-    // recv() can return fewer bytes than asked for, so keep calling it until exactly n bytes are read.
-    // Return false if the connection closes or fails before n bytes arrive.
-}
-bool sendAll(int sock, const char *buf, size_t n)
-{
-    // send() can send fewer bytes than asked for, so keep calling it until all n bytes are sent.
-    // Use the flag MSG_NOSIGNAL. Return false if the connection fails.
-}
+    unsigned char held[4];
+    int heldCount;
+    uint32_t crc;
+
+public:
+    TrailerChecker()
+    {
+        heldCount = 0;
+        crc = 0xFFFFFFFFu;
+    }
+
+    // Give it one received byte. When it already holds 4 bytes, the oldest one
+    // cannot be part of the checksum, so it comes out in "ready" and we return true.
+    bool feed(unsigned char byte, unsigned char &ready)
+    {
+        if (heldCount < 4)
+        {
+            held[heldCount] = byte;
+            heldCount++;
+            return false;
+        }
+
+        ready = held[0];
+        crc = crc32Update(crc, &ready, 1);
+
+        // shift left and put the new byte at the end
+        held[0] = held[1];
+        held[1] = held[2];
+        held[2] = held[3];
+        held[3] = byte;
+
+        return true;
+    }
+
+    // Call when the stream has ended: do the 4 held bytes match our checksum?
+    bool verify()
+    {
+        if (heldCount < 4)
+        {
+            return false;
+        }
+
+        uint32_t received = 0;
+
+        for (int i = 0; i < 4; i++)
+        {
+            received |= (uint32_t)held[i] << (8 * i);
+        }
+
+        return received == (crc ^ 0xFFFFFFFFu);
+    }
+};
 
 int connectToHost(const char *host, int port)
 {
-    // Create a TCP socket and connect it to host:port.
-    // Return the socket, or -1 if the connection fails.
+    // 1. Create TCP socket
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+
+    if (sock == -1)
+    {
+        return -1;
+    }
+
+    // 2. Prepare the load balancer's address
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+
+    if (inet_pton(AF_INET, host, &address.sin_addr) != 1)
+    {
+        close(sock);
+        return -1;
+    }
+
+    // 3. Connect
+    if (connect(sock, (sockaddr *)&address, sizeof(address)) == -1)
+    {
+        close(sock);
+        return -1;
+    }
+
+    // 4. Do not wait forever for a reply
+    setSocketTimeout(sock, REPLY_TIMEOUT_SEC);
+
+    return sock;
 }
+
 bool uploadSource(int sock, const char *sourcePath)
 {
-    // have to do checksum and then send
-    // When the file is finished, call shutdown(sock, SHUT_WR). This is how the server knows the string is complete.
-    // Return false if the file cannot be opened or any send fails.
+    // Message: [status = 0][source code][checksum: 4 bytes]
+    ifstream in(sourcePath, ios::binary);
+
+    if (!in.is_open())
+    {
+        return false;
+    }
+
+    // 1. Status byte (it is part of the checksum too)
+    unsigned char status = 0;
+    uint32_t crc = crc32Update(0xFFFFFFFFu, &status, 1);
+
+    if (!sendAll(sock, (const char *)&status, 1))
+    {
+        return false;
+    }
+
+    // 2. Send the file in chunks and update the checksum with each chunk
+    char buffer[IO_BUFFER_SIZE];
+
+    while (true)
+    {
+        in.read(buffer, IO_BUFFER_SIZE);
+        streamsize bytesRead = in.gcount();
+
+        if (bytesRead == 0)
+        {
+            break;
+        }
+
+        crc = crc32Update(crc, (const unsigned char *)buffer, bytesRead);
+
+        if (!sendAll(sock, buffer, bytesRead))
+        {
+            return false;
+        }
+    }
+
+    // 3. Send the checksum, lowest byte first (same order as server and LB)
+    crc = crc ^ 0xFFFFFFFFu;
+    unsigned char checksum[4];
+
+    for (int i = 0; i < 4; i++)
+    {
+        checksum[i] = (crc >> (8 * i)) & 0xFF;
+    }
+
+    if (!sendAll(sock, (const char *)checksum, 4))
+    {
+        return false;
+    }
+
+    // 4. Tell the other side that the upload is finished
+    return shutdown(sock, SHUT_WR) == 0;
 }
+
 bool receiveResponse(int sock, const char *outTdbgPath, string &outError)
 {
-    // Reply on the wire: [status][payload][CRC-32]. The CRC covers the status byte too.
-    // Feed every received byte (status included) to a TrailerChecker.
-    // Status 1: collect the payload into outError. Status 0: write the payload to the file.
-    // At the end call verify(). If it fails, delete the file, set outError to
-    // "checksum mismatch, response corrupted" and return false.
+    // Reply: [status][payload][checksum: 4 bytes]
+    TrailerChecker checker;
+    ofstream out;
+    char buffer[IO_BUFFER_SIZE];
+    int status = -1; // -1 means the status byte has not come yet
+
+    while (true)
+    {
+        ssize_t received = recv(sock, buffer, IO_BUFFER_SIZE, 0);
+
+        if (received < 0 && errno == EINTR)
+        {
+            continue;
+        }
+
+        if (received <= 0)
+        {
+            break; // finished, timed out or failed: verify() below will tell
+        }
+
+        for (ssize_t i = 0; i < received; i++)
+        {
+            unsigned char byte;
+
+            if (!checker.feed(buffer[i], byte))
+            {
+                continue; // nothing ready yet
+            }
+
+            if (status == -1)
+            {
+                // the very first byte is the status
+                status = byte;
+
+                if (status == 0)
+                {
+                    out.open(outTdbgPath, ios::binary | ios::trunc);
+                }
+            }
+            else if (status == 0)
+            {
+                out.put((char)byte); // payload is the .tdbg file
+            }
+            else
+            {
+                outError += (char)byte; // payload is an error message
+            }
+        }
+    }
+
+    // No reply at all, for example we waited too long in the queue
+    if (status == -1)
+    {
+        outError = "no reply from load balancer";
+        return false;
+    }
+
+    bool fileOk = true;
+
+    if (status == 0)
+    {
+        out.close();
+        fileOk = !out.fail();
+    }
+
+    if (!checker.verify())
+    {
+        remove(outTdbgPath);
+        outError = "checksum mismatch, response corrupted";
+        return false;
+    }
+
+    if (!fileOk)
+    {
+        remove(outTdbgPath);
+        outError = "cannot save the .tdbg file";
+        return false;
+    }
+
+    return status == 0;
+}
+
+bool requestDebugFile(const char *host, int port, const string &sourcePath,
+                      const char *outTdbgPath, string &outError)
+{
+    // 1. Check the file before using the network
+    ifstream test(sourcePath);
+
+    if (!test.is_open())
+    {
+        outError = "cannot open source file: " + sourcePath;
+        return false;
+    }
+    test.close();
+
+    // 2. Connect to the load balancer
+    int sock = connectToHost(host, port);
+
+    if (sock == -1)
+    {
+        outError = "cannot connect to load balancer";
+        return false;
+    }
+
+    // 3. Upload. Even if it fails we still read the reply,
+    //    because the LB may have sent an error like "server busy".
+    uploadSource(sock, sourcePath.c_str());
+
+    // 4. Download the reply
+    bool ok = receiveResponse(sock, outTdbgPath, outError);
+
+    close(sock);
+    return ok;
 }
 
 // =============================================================================================
@@ -211,15 +422,23 @@ bool runCommand(DebugSession &s, const string &line, bool &quitRequested)
 }
 int main(int argc, char *argv[])
 {
-    // you get string LB_HOST and int LB_PORT = 0 in arguments of this main function. 
+    if (argc != 3)
+    {
+        cout << "Usage: ./client <lb_ip> <lb_port>" << endl;
+        return 1;
+    }
 
-    // DebugSession session; initSession(session);
-    // Print a short welcome and the help text.
-    //
-    // Infinite loop:
-    //   if quitRequested, break
-    //
-    // After the loop: closeSession(session) and return 0.
-    // Never exit the loop because of an error. Only quit or the end of the input leaves it.
+    signal(SIGPIPE, SIG_IGN); // a broken connection must not kill the client
 
+    LB_HOST = argv[1];
+    LB_PORT = atoi(argv[2]);
+
+    string error;
+
+    if (requestDebugFile(LB_HOST.c_str(), LB_PORT, "source.bin", TDBG_FILE, error))
+        cout << "Saved " << TDBG_FILE << endl;
+    else
+        cout << "Error: " << error << endl;
+
+    return 0;
 }
