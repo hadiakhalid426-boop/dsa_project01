@@ -359,11 +359,42 @@ The Timeline destructor releases snapshots after every request so memory does no
 
 Used a non-blocking listening socket so the server can check the shutdown flag regularly.
 
+helper.h (cleaning)
+
+server and client dono ko same structs chahiye (Variable, Frame, Snapshot, TTDBHeader), so ye helper.h mein move ker diye. constants, crc32Update, sendAll and setSocketTimeout bhi yahin hain, taake same code 3 files mein repeat na ho.
+
+inline: helper.h kafi .cpp files mein include hota hai, inline se same function baar baar define hone ka masla nahi hota
 
 
+Load balancer changes after review:
+
+Threads: dispatcherLoop ab main thread mein chalta hai, sirf acceptLoop ka alag thread hai (2 threads instead of 3).
+
+Socket mode (Mac): Accepted socket ko wapas blocking banaya kyunki Mac per listening socket ka non-blocking mode copy ho kar recv foran fail kar sakta tha.
+
+Timeout: Timeout lagaya taake quiet/idle client se baqi clients block na hon.
+
+Safe error close (closeAfterError): Close karne se pehle upload ke baqi bytes read karte hain taa-ke connection reset na ho aur error message gum na ho.
+
+Signal safety: Flag ko volatile kiya kyunki signal handler usko change karta hai.
+
+Server save path: Received code ab received.bin mein save hota hai, source.bin mein nahi, taa-ke same folder se client chalne per user ki source.bin overwrite na ho.
 
 
+PHASE 2 CLIENT.cpp
 
+
+client sirf load balancer se baat kerta hai, wo bhe sirf start command per. uske baad next, prv, jmp sab local .tdbg file se chalte hain.
+
+Part A: network
+
+TrailerChecker: hamesha last 4 bytes rok ke rakhta hai, kyuki jab tak stream khatam na ho pata nahi chalta ke checksum kaunse bytes hain. end per verify() unko hamare calculated CRC se compare kerta hai.
+
+uploadSource: status 0 + source code + CRC bhejta hai chunks mein, phir shutdown(SHUT_WR) matlab upload finished.
+
+receiveResponse: pehla byte status hai. 0 ho to payload file mein save, 1 ho to payload error message hai. checksum match na ho to file delete.
+
+requestDebugFile: file check, connect, upload, download. upload fail ho phir bhi reply read kerte hain kyuki LB ne "server busy" bheja ho sakta hai.
 
 
 
