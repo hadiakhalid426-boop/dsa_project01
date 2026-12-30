@@ -30,23 +30,25 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/time.h>
-
+#include <signal.h>
 #include "helper.h"
 
 
 using namespace std;
 
 // ---- Constants ----
-const int32_t MAX_VARS_PER_FRAME = 16;
-const int32_t MAX_STACK_DEPTH = 64;
+
 const int32_t MAX_FUNCS = 128;
 const int32_t MAX_TOKENS = MAX_VARS_PER_FRAME + 2; // kW + func_name + upto 16 params/args
 const int32_t MAX_PATCHES = MAX_FUNCS * 4;
 const uint64_t MAX_SOURCE_BYTES = 15ULL * 1024 * 1024; // sanity cap on the declared file length
-[[maybe_unused]] const int32_t IO_BUFFER_SIZE = 64 * 1024;                  // fixed buffer for streaming to/from disk
-[[maybe_unused]] const int32_t SOCKET_TIMEOUT_SEC = 5;                      // TODO: apply as SO_RCVTIMEO so a deadclient can't hang the server forever
 
+const int32_t SOCKET_TIMEOUT_SEC = 5; // a dead client can't hang the server forever
 
+// the received code is saved here. not named source.bin, because if the client runs
+// in the same folder we would overwrite the user's own source.bin
+const char *RECEIVED_FILE = "received.bin";
+ 
 volatile sig_atomic_t flag = 1;
 
 // ---- Custom data structures
@@ -246,27 +248,6 @@ public:
 
 };
 
-// Core structs
-struct Variable
-{
-    string name;
-    int32_t value;
-};
-struct Frame
-{
-    string func_name;
-    int32_t argc;
-    Variable argv[MAX_VARS_PER_FRAME];
-    int32_t returnLine;
-    Variable locals[MAX_VARS_PER_FRAME];
-    int32_t localCount;
-};
-
-struct Snapshot
-{
-    Frame callStack[MAX_STACK_DEPTH];
-    int32_t stackDepth;
-};
 
 Timeline::~Timeline()
 {
@@ -293,13 +274,7 @@ void writeInt32(FILE *f, int32_t value);
 void writeInt64(FILE *f, int64_t value);
 
 
-struct TTDBHeader
-{
-    char magic[4]; // "TTDB"
-    int32_t version;
-    int32_t stepCount;
-    int64_t indexOffset;
-};
+
 
 void writeHeader(FILE *f, const TTDBHeader &h)
 {
@@ -1316,37 +1291,6 @@ int createListenSocket(int port)
 }
 
 
-bool sendAll(int sock, const char *buf, size_t n)
-{
-    size_t totalSent = 0;
-
-    while (totalSent < n)
-    {
-        ssize_t sent = send(sock,
-                            buf + totalSent,
-                            n - totalSent,
-                            0);
-
-        if (sent < 0)
-        {
-            if (errno == EINTR)
-            {
-                continue;
-            }
-
-            return false;
-        }
-
-        if (sent == 0)
-        {
-            return false;
-        }
-
-        totalSent += sent;
-    }
-
-    return true;
-}
 
 
 bool sendChecksum(int sock, uint32_t crc)
@@ -1603,26 +1547,6 @@ bool sendDebugFile(int sock, const char *filePath)
 
 
 
-bool setSocketTimeout(int sock)
-{
-    timeval timeout{};
-
-    timeout.tv_sec = SOCKET_TIMEOUT_SEC;
-    timeout.tv_usec = 0;
-
-    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == -1)
-    {
-        return false;
-    }
-
-    if (setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == -1)
-    {
-        return false;
-    }
-
-    return true;
-}
-
 
 void handleClient(int clientSock)
 {
@@ -1631,7 +1555,7 @@ void handleClient(int clientSock)
     remove("session.tdbg");
 
     // 1. Receive source file
-    if (!receiveSource(clientSock, "source.bin"))
+    if (!receiveSource(clientSock, RECEIVED_FILE))
     {
         sendError(clientSock,
                   "upload failed or checksum mismatch");
@@ -1644,7 +1568,7 @@ void handleClient(int clientSock)
     try
     {
         // 2. PASS 0x0: Validation
-        if (!validateProgram("source.bin"))
+        if (!validateProgram(RECEIVED_FILE))
         {
             sendError(clientSock,
                       "source validation failed");
@@ -1654,7 +1578,7 @@ void handleClient(int clientSock)
 
         // 3. PASS 0x1: Resolution
         int64_t mainOffset = resolveProgram(
-            "source.bin",
+            RECEIVED_FILE,
             "resolve.bin"
         );
 
@@ -1708,6 +1632,8 @@ void handler(int sig)
 {
     flag = 0;
 }
+
+
 
 
 int main(int argc, char *argv[])
@@ -1797,7 +1723,7 @@ int main(int argc, char *argv[])
         }
 
         // 6. Set socket timeouts
-        if (!setSocketTimeout(clientSock))
+        if (!setSocketTimeout(clientSock, SOCKET_TIMEOUT_SEC))
         {
             perror("setsockopt failed");
             close(clientSock);
