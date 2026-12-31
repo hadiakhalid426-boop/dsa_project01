@@ -37,6 +37,8 @@ const char *PROGRAM_NAME = "ttdb";
 const char *PROMPT = "ttdb> ";
 
 const char *TDBG_FILE = "ttdb_last.tdbg"; // where the downloaded .tdbg is saved
+const char *TEMP_FILE = "ttdb_last.tdbg.tmp"; // download goes here first, so a failed one cannot spoil the old file
+
 const int MAX_JUMP = 1000000000;          // biggest n accepted by jmp
 
 const int MAX_NAME_LENGTH = 16 * 1024 * 1024; // a longer name means a damaged file
@@ -519,113 +521,294 @@ void printSnapshot(int32_t step, int32_t totalSteps, const Snapshot &s); // defi
 
 bool showCurrent(DebugSession &s)
 {
-    // Read the snapshot at s.currentStep, call printSnapshot, delete the snapshot.
-    // If readSnapshotAt returns nullptr, print "damaged .tdbg file" and return false.
+    Snapshot *snap = readSnapshotAt(s.reader, s.currentStep);
+
+    if (snap == nullptr)
+    {
+        cout << "damaged .tdbg file" << endl;
+        return false;
+    }
+
+    printSnapshot(s.currentStep, s.reader.header.stepCount, *snap);
+
+    delete snap;
+    return true;
 }
+
 bool moveBy(DebugSession &s, int32_t delta)
 {
+    // next, prv and both jmp commands all come here
+    if (!s.active)
+    {
+        cout << "no program loaded, use: start <file>" << endl;
+        return false;
+    }
+
+    int64_t newStep = s.currentStep + delta;
+
+    if (newStep < 0 || newStep >= s.reader.header.stepCount)
+    {
+        cout << "cannot move there, you are on step " << s.currentStep + 1
+             << " of " << s.reader.header.stepCount << endl;
+        return false;
+    }
+
+    s.currentStep = newStep;
+    return showCurrent(s);
 }
+
 bool cmdStart(DebugSession &s, const string &sourcePath)
 {
-    // 1. requestDebugFile with host and port, saving to TDBG_FILE.
-    // 2. If it fails, print the error text and return false. Keep the old session as it was.
-    // 3. Open the new file with openTdbg into a NEW local TdbgReader.
-    //    If that fails, print "server sent a damaged .tdbg file", keep the old session, return false.
-    // 4. Only now close the old reader (if s.active), then put the new reader into s,
-    //    set s.currentStep = 0 and s.active = true.
-    // 5. Show step 1 with showCurrent(s).
+    string error;
+
+    // 1. Download into the temp file. If it fails, the old session is not touched.
+    if (!requestDebugFile(LB_HOST.c_str(), LB_PORT, sourcePath, TEMP_FILE, error))
+    {
+        cout << "Error: " << error << endl;
+        return false;
+    }
+
+    // 2. Open it in a new reader, the old one is still safe
+    TdbgReader newReader;
+
+    if (!openTdbg(TEMP_FILE, newReader))
+    {
+        cout << "server sent a damaged .tdbg file" << endl;
+        remove(TEMP_FILE);
+        return false;
+    }
+
+    // 3. The new file is good, so now replace the old session
+    closeSession(s);
+    rename(TEMP_FILE, TDBG_FILE);
+
+    s.reader = newReader;
+    s.currentStep = 0;
+    s.active = true;
+
+    // 4. Show step 1
+    return showCurrent(s);
 }
-bool cmdNext(DebugSession &s) {}
-bool cmdPrv(DebugSession &s) {}
-bool cmdJmpNext(DebugSession &s, int32_t n) {}
-bool cmdJmpPrv(DebugSession &s, int32_t n) { }
+
+bool cmdNext(DebugSession &s)
+{
+    return moveBy(s, 1);
+}
+bool cmdPrv(DebugSession &s)
+{
+    return moveBy(s, -1);
+}
+bool cmdJmpNext(DebugSession &s, int32_t n)
+{
+    return moveBy(s, n);
+}
+bool cmdJmpPrv(DebugSession &s, int32_t n)
+{
+    return moveBy(s, -n);
+}
 
 // =============================================================================================
 // PART E: PRINTING
 // =============================================================================================
 
+void printVariables(const char *title, const Variable vars[], int32_t count)
+{
+    cout << "      " << title << ": ";
+
+    if (count == 0)
+    {
+        cout << "none";
+    }
+
+    for (int32_t i = 0; i < count; i++)
+    {
+        cout << vars[i].name << " = " << vars[i].value << "  ";
+    }
+
+    cout << endl;
+}
+
 void printSnapshot(int32_t step, int32_t totalSteps, const Snapshot &s)
 {
+    cout << endl;
+    cout << "===== Step " << step + 1 << " of " << totalSteps << " =====" << endl;
+
+    // main has ended, so the stack is empty
+    if (s.stackDepth == 0)
+    {
+        cout << "  call stack is empty (program finished)" << endl;
+        return;
+    }
+
+    // callStack[0] is the top, meaning the function running right now
+    for (int32_t i = 0; i < s.stackDepth; i++)
+    {
+        const Frame &frame = s.callStack[i];
+
+        cout << "  " << (i == 0 ? "-> " : "   ") << frame.func_name << endl;
+        printVariables("args  ", frame.argv, frame.argc);
+        printVariables("locals", frame.locals, frame.localCount);
+    }
 }
+
 void printHelp()
 {
-    // Print the commands
+    cout << "Commands:" << endl;
+    cout << "  start <file>   send the program and show step 1" << endl;
+    cout << "  next           go one step forward" << endl;
+    cout << "  prv            go one step back" << endl;
+    cout << "  jmp next <n>   go n steps forward" << endl;
+    cout << "  jmp prv <n>    go n steps back" << endl;
+    cout << "  help           show this list" << endl;
+    cout << "  quit / exit    close the debugger" << endl;
 }
+
 
 // =============================================================================================
 // PART F: THE INFINITE LOOP
 // =============================================================================================
 
+bool parsePositiveNumber(const string &text, int32_t &n)
+{
+    // only digits allowed, so "abc", "-5" and "5x" are all rejected
+    if (text.empty() || text.size() > 10)
+    {
+        return false;
+    }
+
+    for (size_t i = 0; i < text.size(); i++)
+    {
+        if (text[i] < '0' || text[i] > '9')
+        {
+            return false;
+        }
+    }
+
+    long long value = stoll(text);
+
+    if (value < 1 || value > MAX_JUMP)
+    {
+        return false;
+    }
+
+    n = (int32_t)value;
+    return true;
+}
+
 bool runCommand(DebugSession &s, const string &line, bool &quitRequested)
 {
-    // 1. Split the line into words.
-    // 2. If the first word is "ttdb", drop it.
-    // 3. Match the first word:
-    //      start      -> needs a path after it, then cmdStart
-    //      next       -> no more words, then cmdNext
-    //      prv        -> no more words, then cmdPrv
-    //      jmp        -> second word "next" or "prv", third word a positive number ,
-    //                    then cmdJmpNext or cmdJmpPrv
-    //      help       -> printHelp
-    //      quit, exit -> set quitRequested = true
-    // 4. For anything else, or a wrong number of words, print "unknown command" and the help text, and return false.
+    // 1. Split the line into words
+    vector<string> words;
+    stringstream ss(line);
+    string word;
+
+    while (ss >> word)
+    {
+        words.push_back(word);
+    }
+
+    // 2. "ttdb next" is the same as "next"
+    if (!words.empty() && words[0] == "ttdb")
+    {
+        words.erase(words.begin());
+    }
+
+    // user only pressed enter
+    if (words.empty())
+    {
+        return true;
+    }
+
+    // 3. Match the command
+    string command = words[0];
+    size_t count = words.size();
+    int32_t n = 0;
+
+    if (command == "start" && count == 2)
+    {
+        return cmdStart(s, words[1]);
+    }
+    if (command == "next" && count == 1)
+    {
+        return cmdNext(s);
+    }
+    if (command == "prv" && count == 1)
+    {
+        return cmdPrv(s);
+    }
+    if (command == "jmp" && count == 3 && parsePositiveNumber(words[2], n))
+    {
+        if (words[1] == "next")
+        {
+            return cmdJmpNext(s, n);
+        }
+        if (words[1] == "prv")
+        {
+            return cmdJmpPrv(s, n);
+        }
+    }
+    if (command == "help" && count == 1)
+    {
+        printHelp();
+        return true;
+    }
+    if ((command == "quit" || command == "exit") && count == 1)
+    {
+        quitRequested = true;
+        return true;
+    }
+
+    // 4. Nothing matched
+    cout << "unknown command" << endl;
+    printHelp();
+    return false;
 }
+
 int main(int argc, char *argv[])
 {
+    // 1. Check command-line arguments
     if (argc != 3)
     {
         cout << "Usage: ./client <lb_ip> <lb_port>" << endl;
         return 1;
     }
 
-    signal(SIGPIPE, SIG_IGN); // a broken connection must not kill the client
-
     LB_HOST = argv[1];
     LB_PORT = atoi(argv[2]);
 
-    string error;
-
-    
-        if (requestDebugFile(LB_HOST.c_str(), LB_PORT, "source.bin", TDBG_FILE, error))
+    if (LB_PORT <= 0 || LB_PORT > 65535)
     {
-        cout << "Saved " << TDBG_FILE << endl;
-
-        TdbgReader reader;
-
-        if (!openTdbg(TDBG_FILE, reader))
-        {
-            cout << "damaged .tdbg file" << endl;
-            return 1;
-        }
-
-        cout << "Total steps: " << reader.header.stepCount << endl;
-
-        for (int32_t i = 0; i < reader.header.stepCount; i++)
-        {
-            Snapshot *snap = readSnapshotAt(reader, i);
-
-            if (snap == nullptr)
-            {
-                cout << "cannot read step " << i + 1 << endl;
-                break;
-            }
-
-            cout << "step " << i + 1 << ": stack depth " << snap->stackDepth;
-
-            if (snap->stackDepth > 0)
-            {
-                cout << ", running " << snap->callStack[0].func_name;
-            }
-
-            cout << endl;
-            delete snap;
-        }
-
-        closeTdbg(reader);
+        cout << "Invalid port" << endl;
+        return 1;
     }
-    else
-        cout << "Error: " << error << endl;
+
+    // 2. A broken connection must not kill the client
+    signal(SIGPIPE, SIG_IGN);
+
+    DebugSession session;
+    initSession(session);
+
+    cout << "Welcome to the Time-Travel Debugger" << endl;
+    printHelp();
+
+    // 3. Keep taking commands until quit or end of input
+    bool quitRequested = false;
+    string line;
+
+    while (!quitRequested)
+    {
+        cout << PROMPT << flush;
+
+        if (!getline(cin, line))
+        {
+            break;
+        }
+
+        runCommand(session, line, quitRequested);
+    }
+
+    closeSession(session);
+    cout << "Bye" << endl;
 
     return 0;
 }
-
