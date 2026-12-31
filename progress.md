@@ -408,6 +408,41 @@ cmdStart: pehle temp file mein download, phir open kerke check, phir purani sess
 
 
 
+Part E and F: printing and loop
+
+callStack[0] top frame hai yani jo function abhi chal raha hai (-> se dikhaya). last step per stack khali hota hai kyuki main khatam ho gaya.
+
+runCommand line ko words mein torta hai and command match kerta hai. error se loop khatam nahi hota, sirf quit/exit ya input end se.
+
+Error cases
+Case	Kya hota hai
+Queue full:	"server busy, try again later"
+Server start na ho:	"backend server failed to start"
+Client 30 sec se zyada queue mein:	socket close, no reply
+Upload checksum mismatch:	error client ko jata hai
+Reply checksum mismatch:	client file delete kerta hai, "checksum mismatch, response corrupted"
+Bad .tdbg file:	"server sent a damaged .tdbg file", old session rehta hai
+How to run
+
+g++ -std=c++17 server.cpp -o server
+
+g++ -std=c++17 -pthread load_balancer.cpp -o load_balancer
+
+g++ -std=c++17 client.cpp -o client
+
+terminal 1: ./load_balancer 127.0.0.1 5001 (server khud start hojata hai)
+
+terminal 2: ./client 127.0.0.1 5000 and phir start source.bin
+
+
+
+#testing
+
+<img width="1302" height="1318" alt="image" src="https://github.com/user-attachments/assets/917b3e77-a306-4295-b707-12bf72b4edb9" />
+
+<img width="756" height="478" alt="image" src="https://github.com/user-attachments/assets/26256286-92ae-496c-b0f0-739fed54f6fc" />
+
+
 
 
 
