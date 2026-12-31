@@ -5,3 +5,8 @@ load_balancer
 /resolve.bin
 /session.tdbg
 /ttdb_last.tdbg
+
+/debugger
+*.dSYM/
+/received.bin
+/ttdb_last.tdbg.tmp
