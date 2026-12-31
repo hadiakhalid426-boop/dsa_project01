@@ -396,7 +396,15 @@ receiveResponse: pehla byte status hai. 0 ho to payload file mein save, 1 ho to 
 
 requestDebugFile: file check, connect, upload, download. upload fail ho phir bhi reply read kerte hain kyuki LB ne "server busy" bheja ho sakta hai.
 
+Part B: .tdbg read kerna
 
+read functions server ke write functions ka ulta hain, same order mein.
+
+header ko field by field read kia, kyuki struct mein padding hoti hai (24 bytes) but file mein header 20 bytes ka hai.
+
+readSnapshotAt: index[step] se position milti hai, fseek se seedha wahan jump. pehle wale snapshots read nahi kerne parte.
+
+damaged file check: magic, version, index ka size, and har count array ki limit ke andar hai ya nahi.
 
 Part C and D: session and commands
 
@@ -436,7 +444,7 @@ terminal 2: ./client 127.0.0.1 5000 and phir start source.bin
 
 
 
-#testing
+# testing
 
 <img width="1302" height="1318" alt="image" src="https://github.com/user-attachments/assets/917b3e77-a306-4295-b707-12bf72b4edb9" />
 
